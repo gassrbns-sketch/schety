@@ -984,7 +984,8 @@ function renderSession(id) {
   if (s.status === 'planned' && s.plan_date && S.plans.has(s.plan_date)) {
     parts.push(`<button id="delplan" class="danger" style="width:100%;margin-top:32px">Удалить план</button>`);
   }
-  if (s.status !== 'planned') {
+  // Завершённое занятие — факт: сброс стёр бы его файл и запись в workouts.md (так пропали 01.12 и 08.12).
+  if (s.status !== 'planned' && s.status !== 'done') {
     parts.push(`<button id="reset" class="danger" style="width:100%;margin-top:32px">${s.plan_date && S.plans.has(s.plan_date) ? 'Сбросить к плану' : 'Удалить занятие'}</button>`);
   }
   view.innerHTML = parts.join('');
