@@ -301,24 +301,6 @@ function buildText(s) {
   return lines.join('\n');
 }
 
-const ENTRY_HEADER = /^## \d{4}-\d{2}-\d{2} \d{2}:\d{2}$/;
-/** Дописать запись в конец workouts.md или заменить блок с тем же заголовком. */
-function upsertWorkout(md, header, body) {
-  body = body.replace(/^## /gm, '\\## ');   // текст не должен разбивать файл на лишние записи
-  const block = `${header}\n\n${body}\n`;
-  const lines = md.split('\n');
-  const at = lines.indexOf(header);
-  if (at < 0) {
-    const base = md.trim() ? md.replace(/\s+$/, '') : '# Описания тренировок';
-    return `${base}\n\n${block}`;
-  }
-  let end = lines.length;
-  for (let i = at + 1; i < lines.length; i++) if (ENTRY_HEADER.test(lines[i])) { end = i; break; }
-  const before = lines.slice(0, at).join('\n').replace(/\s+$/, '');
-  const after = lines.slice(end).join('\n');
-  return `${before}\n\n${block}${after ? '\n' + after : ''}`;
-}
-
 /** Убрать из workouts.md блок с этим заголовком (если его нет — текст не меняется). */
 function removeWorkout(md, header) {
   const lines = md.split('\n');
@@ -333,13 +315,7 @@ function removeWorkout(md, header) {
 
 /* ---------- GitHub ---------- */
 
-const b64encode = str => {
-  const bytes = new TextEncoder().encode(str);
-  let bin = '';
-  for (let i = 0; i < bytes.length; i += 0x8000) bin += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
-  return btoa(bin);
-};
-const b64decode = b64 => new TextDecoder().decode(Uint8Array.from(atob(b64.replace(/\s/g, '')), c => c.charCodeAt(0)));
+// ENTRY_HEADER, upsertWorkout, b64encode, b64decode — в shared.js (общие с sw.js).
 
 class GhError extends Error {
   constructor(status, msg) { super(msg); this.status = status; }
@@ -471,6 +447,57 @@ async function pushDeletes() {
 }
 
 let syncTimer = null, syncing = false;
+
+/**
+ * Поставить неотправленные занятия в очередь для service worker и попросить Background Sync.
+ * Тексты готовит страница (buildText есть только здесь), service worker только пишет их в GitHub.
+ * false — Background Sync нет (не Chrome) или нечего отправлять: тогда отправляет страница.
+ */
+async function queueBackgroundSync() {
+  if (!S.settings.token || !('serviceWorker' in navigator)) return false;
+  const items = [];
+  for (const s of S.sessions.values()) {
+    if (s.status === 'planned' || !(s.sync.dirty || s.sync.mdDirty)) continue;
+    if (pendingDeletes().some(d => d.id === s.id)) continue;   // сначала удаление — его делает страница
+    items.push({
+      id: s.id,
+      ver: s.sync.ver,
+      path: `${PATHS.sessions}/${s.id}.json`,
+      text: s.sync.dirty ? JSON.stringify(sessionForFile(s), null, 2) + '\n' : null,
+      msg: `Тренировка ${s.date} (${s.status === 'done' ? 'завершена' : 'идёт'})`,
+      md: s.status === 'done' && s.sync.mdDirty
+        ? { path: PATHS.workouts, header: s.md_header, body: buildText(s), msg: `Тренировка ${s.date} → workouts.md` }
+        : null,
+    });
+  }
+  if (!items.length) return false;
+  try {
+    const reg = await navigator.serviceWorker.ready;
+    if (!reg.sync) return false;
+    const { owner, repo, branch } = S.settings;
+    await db.set(OUTBOX_KEY, { owner, repo, branch, items });
+    await reg.sync.register(SYNC_TAG);
+    return true;
+  } catch { return false; }
+}
+
+/** Принять из IndexedDB состояние отправки, записанное service worker, если занятие с тех пор не правилось. */
+async function adoptSyncState() {
+  let changed = false;
+  for (const s of S.sessions.values()) {
+    const d = await db.get('session:' + s.id);
+    if (d?.sync && d.sync.ver === s.sync.ver && (d.sync.dirty !== s.sync.dirty || d.sync.mdDirty !== s.sync.mdDirty)) {
+      s.sync = d.sync;
+      changed = true;
+    }
+  }
+  if (changed) {
+    const m = await db.get('meta');
+    if (m?.lastSync && m.lastSync > (S.meta.lastSync || 0)) { S.meta.lastSync = m.lastSync; S.meta.lastError = null; }
+    renderSync();
+    if (route().name === 'list') render();
+  }
+}
 
 function touch(s) {
   s.sync.dirty = true;
@@ -1708,8 +1735,17 @@ async function boot() {
   addEventListener('resize', () => { if (route().name === 'session') view.querySelectorAll('.rod').forEach(layoutRod); });
   document.addEventListener('visibilitychange', () => {
     updateWakeLock();
-    if (document.visibilityState === 'hidden') syncAll();   // попытка отправить, пока вкладку не усыпили
-    else if (hasPendingSync()) syncAll();                    // вернулись в приложение — дослать, не дожидаясь таймера
+    if (document.visibilityState === 'hidden') {
+      // Экран гаснет: отправку берёт service worker (Background Sync), страницу браузер скоро заморозит.
+      queueBackgroundSync().then(ok => { if (ok) clearTimeout(syncTimer); else syncAll(); });
+    } else {
+      // Вернулись: забрать то, что отправил service worker, и дослать остальное.
+      adoptSyncState().then(() => { if (hasPendingSync()) syncAll(); });
+    }
+  });
+  navigator.serviceWorker?.addEventListener('message', e => {
+    if (e.data?.type === 'synced') adoptSyncState();
+    else if (e.data?.type === 'sync') syncAll();
   });
 
   if (navigator.storage?.persist) navigator.storage.persist().catch(() => {});
