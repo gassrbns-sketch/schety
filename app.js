@@ -23,6 +23,8 @@ const MORNING_FIELDS = ['date', 'weight_kg', 'readiness', 'discomfort', 'sleep_q
 const APP_VERSION = 20;   // совпадает с CACHE в sw.js
 const PAST_SHOWN = 5;     // прошедших занятий в списке; остальные — под «Ещё прошедшие»
 const SYNC_DELAY_MS = 60_000;
+const FETCH_TIMEOUT_MS = 20_000;   // один запрос к GitHub
+const NET_RETRY_MS = 30_000;       // повтор после сбоя сети; после ошибки GitHub (401, 403…) — через 5 минут
 const TOKEN_WARN_DAYS = 14;
 const DEFAULT_REST_S = 120;
 const TYPES = {
@@ -346,17 +348,28 @@ class GhError extends Error {
 async function ghFetch(method, url, body) {
   const { token } = S.settings;
   if (!token) throw new GhError(0, 'нет токена');
-  const r = await fetch(url, {
-    method,
-    cache: 'no-store',
-    headers: {
-      Authorization: `Bearer ${token}`,
-      Accept: 'application/vnd.github+json',
-      'X-GitHub-Api-Version': '2022-11-28',
-      ...(body ? { 'Content-Type': 'application/json' } : {}),
-    },
-    body: body ? JSON.stringify(body) : undefined,
-  });
+  // Без таймаута запрос в плохой сети висит минутами, и вся отправка стоит (syncing не сбрасывается).
+  const ctl = new AbortController();
+  const timer = setTimeout(() => ctl.abort(), FETCH_TIMEOUT_MS);
+  let r;
+  try {
+    r = await fetch(url, {
+      method,
+      cache: 'no-store',
+      signal: ctl.signal,
+      headers: {
+        Authorization: `Bearer ${token}`,
+        Accept: 'application/vnd.github+json',
+        'X-GitHub-Api-Version': '2022-11-28',
+        ...(body ? { 'Content-Type': 'application/json' } : {}),
+      },
+      body: body ? JSON.stringify(body) : undefined,
+    });
+  } catch (e) {
+    throw new GhError(0, ctl.signal.aborted ? `GitHub не ответил за ${FETCH_TIMEOUT_MS / 1000} с` : 'нет связи с GitHub');
+  } finally {
+    clearTimeout(timer);
+  }
   const exp = r.headers.get('github-authentication-token-expiration');
   if (exp && exp !== S.meta.tokenExp) { S.meta.tokenExp = exp; saveMeta(); }
   return r;
@@ -410,6 +423,9 @@ async function ghDelete(path, message) {
 /* ---------- синхронизация ---------- */
 
 const pendingDeletes = () => S.meta.deletes || [];
+const hasPendingSync = () => pendingDeletes().length > 0
+  || [...S.sessions.values()].some(s => s.status !== 'planned' && (s.sync.dirty || s.sync.mdDirty))
+  || [...S.checkins.values()].some(c => c.dirty);
 
 /** Сброс занятия: локально — к плану (или удалить, если плана нет), в GitHub — убрать файл сессии и блок в workouts.md. */
 async function resetSession(s) {
@@ -604,8 +620,8 @@ async function syncAll() {
   if (!failed) S.meta.lastSync = Date.now();
   await saveMeta();
   syncing = false;
-  if (failed) scheduleSync(5 * 60_000);
-  else if (pendingDeletes().length || [...S.sessions.values()].some(s => s.sync.dirty || s.sync.mdDirty) || [...S.checkins.values()].some(c => c.dirty)) scheduleSync(SYNC_DELAY_MS);
+  if (failed) scheduleSync(failed.status ? 5 * 60_000 : NET_RETRY_MS);
+  else if (hasPendingSync()) scheduleSync(SYNC_DELAY_MS);
   renderSync();
   if (route().name === 'list') render();
 }
@@ -1693,6 +1709,7 @@ async function boot() {
   document.addEventListener('visibilitychange', () => {
     updateWakeLock();
     if (document.visibilityState === 'hidden') syncAll();   // попытка отправить, пока вкладку не усыпили
+    else if (hasPendingSync()) syncAll();                    // вернулись в приложение — дослать, не дожидаясь таймера
   });
 
   if (navigator.storage?.persist) navigator.storage.persist().catch(() => {});
